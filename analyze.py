@@ -195,6 +195,66 @@ axes[1].set_title("(b) Concentration across events", loc="left"); axes[1].legend
 fig.tight_layout()
 save(fig, "fig_bursts")
 
+# Timeliness probe (latency-probe.js): store record time -> visible at the feed's HTTP interface
+def read_probe(path):
+    rows = []
+    with gzip.open(path, "rt", encoding="utf8") as f:
+        try:
+            for line in f:
+                rows.append(json.loads(line))
+        except EOFError:
+            pass
+    return rows
+
+
+probe = sorted(glob.glob(os.path.join(HERE, "data", "latency-probe-*.ndjson.gz")))
+put("ISLAT", "1" if probe else "0")
+if probe:
+    R = read_probe(probe[-1])
+    hdr = R[0]
+    store = collections.defaultdict(list)          # event -> [(seen at store, sig)]
+    for r in R:
+        if r.get("o") == "s":
+            store[r["id"]].append((r["t"], r["sig"]))
+    fch = [r for r in R if r.get("o") == "f" and not r["full"]]
+    # delay = time the probe saw the change at the interface - time it saw it at the store.
+    # exact: the store showed the same prices; near: the last store change of that event.
+    delay, near = [], []
+    for r in fch:
+        obs = [(t, sig) for t, sig in store.get(r["id"], []) if r["t"] - 2000 <= t <= r["t"] + hdr["store_ms"]]
+        same = [t for t, sig in obs if sig == r["sig"]]
+        if same:
+            delay.append(r["t"] - max(same))
+        if obs:
+            near.append(r["t"] - max(t for t, _ in obs))
+    delay, near = np.array(delay), np.array(near)
+    put("Lnearn", num(len(near))); put("Lnearmed", f"{np.median(near):.0f}"); put("Lnearpnn", f"{np.percentile(near, 99):.0f}")
+    qf = np.array([r["ms"] for r in R if r.get("q") == "f" and not r["full"]])
+    lag = np.array([r["lag"] for r in R if r.get("h") and r.get("lag") is not None])
+    ts = [r["t"] for r in R if "t" in r]
+    put("Ldate", pd.Timestamp(hdr["t"], unit="ms").strftime("%d %B %Y").lstrip("0"))
+    put("Lmins", f"{(max(ts) - min(ts)) / 60000:.0f}")
+    put("Lsports", " and ".join(SPORT[s].lower() for s in hdr["sports"]))
+    put("Lfeedms", str(hdr["feed_ms"])); put("Lstorems", str(hdr["store_ms"]))
+    put("Lchanges", num(len(fch))); put("Lmatched", num(len(delay))); put("Lmatchpct", pct(len(delay) / len(fch)))
+    put("Lmed", f"{np.median(delay):.0f}"); put("Lpninety", f"{np.percentile(delay, 90):.0f}")
+    put("Lpnn", f"{np.percentile(delay, 99):.0f}"); put("Lmax", f"{delay.max():.0f}")
+    put("Lreqn", num(len(qf))); put("Lreqmed", f"{np.median(qf):.1f}"); put("Lreqpnn", f"{np.percentile(qf, 99):.1f}")
+    put("Lreplagmed", f"{np.median(lag):.0f}"); put("Lreplagmax", f"{lag.max():.0f}")
+    put("Lerrors", num(sum(1 for r in R if "err" in r)))
+    print("probe:", {k: v for k, v in macros.items() if k.startswith("L")})
+
+ext = sorted(glob.glob(os.path.join(HERE, "data", "latency-ext-*.ndjson.gz")))
+if ext:
+    qx = np.array([r["ms"] for r in read_probe(ext[-1]) if r.get("q") == "f" and not r["full"]])
+    put("Lextn", num(len(qx))); put("Lextmed", f"{np.median(qx):.0f}"); put("Lextpnn", f"{np.percentile(qx, 99):.0f}")
+
+def write_numbers():
+    with open(os.path.join(GEN, "numbers.tex"), "w", encoding="utf8") as f:
+        for k, v in macros.items():
+            f.write(f"\\newcommand{{\\{k}}}{{{v}}}\n")
+
+
 # ───────────────────────────── Dataset B: tick panel ─────────────────────────────
 ev, ticks, scores, nerr = {}, [], collections.defaultdict(list), 0
 hdr = None
@@ -218,6 +278,11 @@ for f in sorted(glob.glob(os.path.join(HERE, "data", "ticks-*.ndjson.gz"))):
                     nerr += 1
     except EOFError:
         pass
+
+if not ticks:
+    write_numbers()
+    print(f"A: {macros['Adays']} days, {macros['Aalerts']} alerts | no tick recording in data/, Dataset B skipped")
+    raise SystemExit
 
 T0, T1 = ticks[0][0], ticks[-1][0]
 hours = (T1 - T0) / 3.6e6
@@ -421,63 +486,7 @@ put("Bbiglive", num(len(big)))
 put("Bbignearscore", pct(near / len(big)) if len(big) else "n/a")
 put("Bscorechanges", num(sum(len(v) for v in scores.values())))
 
-# Timeliness probe (latency-probe.js): store record time -> visible at the feed's HTTP interface
-def read_probe(path):
-    rows = []
-    with gzip.open(path, "rt", encoding="utf8") as f:
-        try:
-            for line in f:
-                rows.append(json.loads(line))
-        except EOFError:
-            pass
-    return rows
-
-
-probe = sorted(glob.glob(os.path.join(HERE, "data", "latency-probe-*.ndjson.gz")))
-put("ISLAT", "1" if probe else "0")
-if probe:
-    R = read_probe(probe[-1])
-    hdr = R[0]
-    store = collections.defaultdict(list)          # event -> [(seen at store, sig)]
-    for r in R:
-        if r.get("o") == "s":
-            store[r["id"]].append((r["t"], r["sig"]))
-    fch = [r for r in R if r.get("o") == "f" and not r["full"]]
-    # delay = time the probe saw the change at the interface - time it saw it at the store.
-    # exact: the store showed the same prices; near: the last store change of that event.
-    delay, near = [], []
-    for r in fch:
-        obs = [(t, sig) for t, sig in store.get(r["id"], []) if r["t"] - 2000 <= t <= r["t"] + hdr["store_ms"]]
-        same = [t for t, sig in obs if sig == r["sig"]]
-        if same:
-            delay.append(r["t"] - max(same))
-        if obs:
-            near.append(r["t"] - max(t for t, _ in obs))
-    delay, near = np.array(delay), np.array(near)
-    put("Lnearn", num(len(near))); put("Lnearmed", f"{np.median(near):.0f}"); put("Lnearpnn", f"{np.percentile(near, 99):.0f}")
-    qf = np.array([r["ms"] for r in R if r.get("q") == "f" and not r["full"]])
-    lag = np.array([r["lag"] for r in R if r.get("h") and r.get("lag") is not None])
-    ts = [r["t"] for r in R if "t" in r]
-    put("Ldate", pd.Timestamp(hdr["t"], unit="ms").strftime("%d %B %Y").lstrip("0"))
-    put("Lmins", f"{(max(ts) - min(ts)) / 60000:.0f}")
-    put("Lsports", " and ".join(SPORT[s].lower() for s in hdr["sports"]))
-    put("Lfeedms", str(hdr["feed_ms"])); put("Lstorems", str(hdr["store_ms"]))
-    put("Lchanges", num(len(fch))); put("Lmatched", num(len(delay))); put("Lmatchpct", pct(len(delay) / len(fch)))
-    put("Lmed", f"{np.median(delay):.0f}"); put("Lpninety", f"{np.percentile(delay, 90):.0f}")
-    put("Lpnn", f"{np.percentile(delay, 99):.0f}"); put("Lmax", f"{delay.max():.0f}")
-    put("Lreqn", num(len(qf))); put("Lreqmed", f"{np.median(qf):.1f}"); put("Lreqpnn", f"{np.percentile(qf, 99):.1f}")
-    put("Lreplagmed", f"{np.median(lag):.0f}"); put("Lreplagmax", f"{lag.max():.0f}")
-    put("Lerrors", num(sum(1 for r in R if "err" in r)))
-    print("probe:", {k: v for k, v in macros.items() if k.startswith("L")})
-
-ext = sorted(glob.glob(os.path.join(HERE, "data", "latency-ext-*.ndjson.gz")))
-if ext:
-    qx = np.array([r["ms"] for r in read_probe(ext[-1]) if r.get("q") == "f" and not r["full"]])
-    put("Lextn", num(len(qx))); put("Lextmed", f"{np.median(qx):.0f}"); put("Lextpnn", f"{np.percentile(qx, 99):.0f}")
-
-with open(os.path.join(GEN, "numbers.tex"), "w", encoding="utf8") as f:
-    for k, v in macros.items():
-        f.write(f"\\newcommand{{\\{k}}}{{{v}}}\n")
+write_numbers()
 print(f"A: {macros['Adays']} days, {macros['Aalerts']} alerts | B: {hours:.2f} h, {len(C)} changes, {len(ev)} events, errors={nerr}")
 for k in sorted(macros):
     print(f"  {k} = {macros[k]}")
